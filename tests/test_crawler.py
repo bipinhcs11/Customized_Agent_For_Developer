@@ -4,7 +4,8 @@ Smoke tests for tools.skill_generator.crawler.
 Covers:
   - Pure helpers: _strip_java_noise, _split_csv_types, _import_tail_tokens,
     _extract_properties_prefixes, _extract_yaml_prefixes, _normalize_java_version
-  - File parsers: parse_java_file, parse_sql_file
+  - File parsers: parse_java_file, parse_sql_file, parse_xml_file,
+    parse_config_file, parse_shell_file
   - The _iter_files exclude logic — specifically the bug where absolute path
     components (e.g. the parent dir being named "build") would cause all files
     to be silently skipped.
@@ -26,6 +27,9 @@ from tools.skill_generator.crawler import (
     crawl,
     parse_java_file,
     parse_sql_file,
+    parse_xml_file,
+    parse_config_file,
+    parse_shell_file,
     _iter_files,
     DEFAULT_EXCLUDE_DIRS,
 )
@@ -346,6 +350,267 @@ class TestCrawlEndToEnd(unittest.TestCase):
         net_modules_after = {k for k in sys.modules if "urllib" in k or "http" in k}
         self.assertEqual(net_modules_before, net_modules_after,
                          "crawl() must not import network modules")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# parse_xml_file
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestParseXmlFileWebXml(unittest.TestCase):
+    def _write(self, tmpdir, name, content):
+        p = Path(tmpdir) / name
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    def test_web_xml_servlet_mapping(self):
+        content = """\
+<?xml version="1.0"?>
+<web-app>
+  <servlet>
+    <servlet-name>FileServlet</servlet-name>
+    <servlet-class>com.example.FileServlet</servlet-class>
+  </servlet>
+  <servlet-mapping>
+    <servlet-name>FileServlet</servlet-name>
+    <url-pattern>/files/*</url-pattern>
+  </servlet-mapping>
+</web-app>
+"""
+        with tempfile.TemporaryDirectory() as td:
+            p = self._write(td, "web.xml", content)
+            result, warn = parse_xml_file(p, Path(td))
+            self.assertIsNone(warn)
+            self.assertIsNotNone(result)
+            self.assertEqual(result.xml_type, "web_xml")
+            self.assertTrue(any(
+                s["kind"] == "servlet_mapping" and s["url_pattern"] == "/files/*"
+                for s in result.signals
+            ))
+
+    def test_web_xml_servlet_class_captured(self):
+        content = """\
+<?xml version="1.0"?>
+<web-app>
+  <servlet>
+    <servlet-name>BatchServlet</servlet-name>
+    <servlet-class>com.example.BatchServlet</servlet-class>
+  </servlet>
+  <servlet-mapping>
+    <servlet-name>BatchServlet</servlet-name>
+    <url-pattern>/batch</url-pattern>
+  </servlet-mapping>
+</web-app>
+"""
+        with tempfile.TemporaryDirectory() as td:
+            p = self._write(td, "web.xml", content)
+            result, _ = parse_xml_file(p, Path(td))
+            self.assertTrue(any(
+                s.get("class") == "com.example.BatchServlet"
+                for s in result.signals
+            ))
+
+
+class TestParseXmlFileStrutsConfig(unittest.TestCase):
+    def test_struts_action_mapping(self):
+        content = """\
+<?xml version="1.0"?>
+<struts-config>
+  <action-mappings>
+    <action path="/login" type="com.example.LoginAction"/>
+    <action path="/logout" type="com.example.LogoutAction"/>
+  </action-mappings>
+</struts-config>
+"""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "struts-config.xml"
+            p.write_text(content, encoding="utf-8")
+            result, warn = parse_xml_file(p, Path(td))
+            self.assertIsNone(warn)
+            self.assertEqual(result.xml_type, "struts_config")
+            paths = [s["path"] for s in result.signals if s["kind"] == "struts_action"]
+            self.assertIn("/login", paths)
+            self.assertIn("/logout", paths)
+
+
+class TestParseXmlFileSpringContext(unittest.TestCase):
+    def test_spring_bean_captured(self):
+        content = """\
+<?xml version="1.0"?>
+<beans xmlns="http://www.springframework.org/schema/beans">
+  <bean id="fileDeliveryService" class="com.example.FileDeliveryService"/>
+  <bean id="invoiceService" class="com.example.InvoiceService"/>
+</beans>
+"""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "applicationContext.xml"
+            p.write_text(content, encoding="utf-8")
+            result, warn = parse_xml_file(p, Path(td))
+            self.assertIsNone(warn)
+            self.assertEqual(result.xml_type, "spring_context")
+            bean_ids = [s["id"] for s in result.signals if s["kind"] == "bean"]
+            self.assertIn("fileDeliveryService", bean_ids)
+            self.assertIn("invoiceService", bean_ids)
+
+
+class TestParseXmlFileErrors(unittest.TestCase):
+    def test_invalid_xml_returns_warning(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "broken.xml"
+            p.write_text("<unclosed>oops", encoding="utf-8")
+            result, warn = parse_xml_file(p, Path(td))
+            self.assertIsNone(result)
+            self.assertIsNotNone(warn)
+            self.assertIn("xml-parse-error", warn)
+
+    def test_unknown_xml_with_no_signals_returns_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "random.xml"
+            p.write_text("<config><key>value</key></config>", encoding="utf-8")
+            result, warn = parse_xml_file(p, Path(td))
+            self.assertIsNone(result)
+
+    def test_too_small_file_returns_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "tiny.xml"
+            p.write_text("<a/>", encoding="utf-8")
+            result, warn = parse_xml_file(p, Path(td))
+            self.assertIsNone(result)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# parse_config_file
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestParseConfigFileProperties(unittest.TestCase):
+    def test_properties_file_captures_prefixes(self):
+        content = (
+            "spring.datasource.url=jdbc:postgresql://localhost/db\n"
+            "spring.datasource.username=admin\n"
+            "server.port=8080\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "application.properties"
+            p.write_text(content, encoding="utf-8")
+            result, warn = parse_config_file(p, Path(td))
+            self.assertIsNone(warn)
+            self.assertIsNotNone(result)
+            self.assertEqual(result.config_type, "properties")
+            self.assertIn("spring.datasource", result.key_prefixes)
+            self.assertIn("server.port", result.key_prefixes)
+
+    def test_properties_comments_skipped(self):
+        content = "# spring.mail.host=localhost\napp.name=MyApp\n"
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "app.properties"
+            p.write_text(content, encoding="utf-8")
+            result, _ = parse_config_file(p, Path(td))
+            self.assertNotIn("spring.mail", result.key_prefixes)
+            self.assertIn("app.name", result.key_prefixes)
+
+    def test_properties_no_meaningful_lines_returns_none(self):
+        content = "# just a comment file\n! another comment\n"
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "empty.properties"
+            p.write_text(content, encoding="utf-8")
+            result, warn = parse_config_file(p, Path(td))
+            self.assertIsNone(result)
+
+
+class TestParseConfigFileYaml(unittest.TestCase):
+    def test_yaml_file_captures_prefixes(self):
+        content = (
+            "spring:\n"
+            "  datasource:\n"
+            "    url: jdbc:postgresql://localhost/db\n"
+            "server:\n"
+            "  port: 8080\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "application.yml"
+            p.write_text(content, encoding="utf-8")
+            result, warn = parse_config_file(p, Path(td))
+            self.assertIsNone(warn)
+            self.assertIsNotNone(result)
+            self.assertEqual(result.config_type, "yaml")
+            self.assertIn("spring", result.key_prefixes)
+            self.assertIn("spring.datasource", result.key_prefixes)
+            self.assertIn("server", result.key_prefixes)
+
+    def test_yaml_comments_skipped(self):
+        content = "# spring.mail.host: localhost\napp:\n  name: test\n"
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "app.yaml"
+            p.write_text(content, encoding="utf-8")
+            result, _ = parse_config_file(p, Path(td))
+            self.assertNotIn("spring.mail", result.key_prefixes)
+            self.assertIn("app", result.key_prefixes)
+
+    def test_unsupported_extension_returns_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            p.write_text('{"key": "value"}', encoding="utf-8")
+            result, warn = parse_config_file(p, Path(td))
+            self.assertIsNone(result)
+            self.assertIsNone(warn)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# parse_shell_file
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestParseShellFile(unittest.TestCase):
+    def _write(self, tmpdir, name, content):
+        p = Path(tmpdir) / name
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    def test_java_jar_invocation_captured(self):
+        content = "#!/bin/bash\njava -jar myapp.jar --spring.profiles.active=prod\n"
+        with tempfile.TemporaryDirectory() as td:
+            p = self._write(td, "start.sh", content)
+            result, warn = parse_shell_file(p, Path(td))
+            self.assertIsNone(warn)
+            self.assertIsNotNone(result)
+            self.assertIn("myapp.jar", result.java_jars)
+
+    def test_java_class_invocation_captured(self):
+        content = "#!/bin/bash\njava -cp . com.example.BatchRunner run\n"
+        with tempfile.TemporaryDirectory() as td:
+            p = self._write(td, "batch.sh", content)
+            result, _ = parse_shell_file(p, Path(td))
+            self.assertIsNotNone(result)
+            self.assertTrue(any("BatchRunner" in cls for cls in result.java_invocations))
+
+    def test_sql_invocation_captured(self):
+        content = "#!/bin/bash\npsql -f schema.sql -d mydb\n"
+        with tempfile.TemporaryDirectory() as td:
+            p = self._write(td, "setup.sh", content)
+            result, _ = parse_shell_file(p, Path(td))
+            self.assertIsNotNone(result)
+            self.assertIn("schema.sql", result.sql_invocations)
+
+    def test_env_vars_captured(self):
+        content = "#!/bin/bash\nexport SPRING_PROFILES_ACTIVE=prod\nexport JAVA_OPTS=-Xmx512m\n"
+        with tempfile.TemporaryDirectory() as td:
+            p = self._write(td, "env.sh", content)
+            result, _ = parse_shell_file(p, Path(td))
+            self.assertIsNotNone(result)
+            self.assertIn("SPRING_PROFILES_ACTIVE", result.env_vars)
+            self.assertIn("JAVA_OPTS", result.env_vars)
+
+    def test_empty_shell_file_returns_none(self):
+        content = "#!/bin/bash\n# just comments\necho hello\n"
+        with tempfile.TemporaryDirectory() as td:
+            p = self._write(td, "noop.sh", content)
+            result, warn = parse_shell_file(p, Path(td))
+            self.assertIsNone(result)
+
+    def test_too_small_file_returns_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "tiny.sh"
+            p.write_text("x", encoding="utf-8")
+            result, warn = parse_shell_file(p, Path(td))
+            self.assertIsNone(result)
 
 
 if __name__ == "__main__":

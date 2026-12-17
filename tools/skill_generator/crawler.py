@@ -705,7 +705,7 @@ def parse_sql_file(path: Path, repo_root: Path) -> tuple:
 # ─────────────────────────────────────────────────────────────────────────────
 
 RE_SH_JAVA_CLASS = re.compile(r"\bjava\b[^\n]*?\s([\w.]+\.[A-Z]\w+)")
-RE_SH_JAR = re.compile(r"\b-jar\s+([\w./-]+\.jar)\b")
+RE_SH_JAR = re.compile(r"(?<!\w)-jar\s+([\w./-]+\.jar)")
 RE_SH_PSQL = re.compile(r"\b(?:psql|mysql|sqlplus|sqlcmd|mongo|cqlsh)\b[^\n]*?(?:-f\s+|<\s*)([\w./-]+\.sql)")
 RE_SH_ENV_VAR = re.compile(r"\b(SPRING_PROFILES_ACTIVE|JAVA_OPTS|JAVA_HOME|CLASSPATH|MAVEN_OPTS|GRADLE_OPTS|DB_URL|DATABASE_URL)\b")
 
